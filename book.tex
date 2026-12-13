@@ -1,4 +1,8 @@
 \documentclass[11pt,oneside,openany]{book}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\tikzset{box/.style={draw=ink,fill=paper,rounded corners=3pt,align=center,
+inner sep=6pt,font=\small},flow/.style={-{Stealth},thick,teal}}
 \usepackage[T1]{fontenc}
 \usepackage{lmodern,amsmath,booktabs,xcolor,listings}
 \usepackage[a4paper,margin=27mm,headheight=15pt]{geometry}
@@ -38,13 +42,14 @@ frame=single,rulecolor=\color{paper},framesep=5pt,xleftmargin=6pt,xrightmargin=6
 \vfill
 One expression, two intermediate representations, one observable result.
 
-\textit{Includes a working front end, an LLVM C++ inspector and guided source readings.}
+\textit{Two hands-on labs, four cMLIR programs and a guide to the LLVM source tree.}
 \end{titlepage}
 \tableofcontents
 \mainmatter
 \input{chapters/frontend}
 \input{chapters/llvm}
 \input{chapters/mlir}
+\input{chapters/cmlir}
 \input{chapters/advanced}
 \appendix
 \chapter{The complete Tiny compiler}

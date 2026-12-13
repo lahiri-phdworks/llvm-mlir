@@ -1,0 +1,257 @@
+\chapter{Lab 1 to Lab 2: building cMLIR}
+\section{Begin with the branch you already know}
+In Lab 1 you supplied a C function to Clang and inspected the result. This time we will write the part that decides what operations to emit. First, collect a baseline from the repository root.
+\begin{lstlisting}
+./01-branches/run.sh
+./01-branches/experiment.sh
+\end{lstlisting}
+At input zero, the signed comparison in \code{adjust.c} is false. Its else arm subtracts three. Check the incoming pair in the phi against that prediction. The second command deliberately returns a value from the wrong path in a scratch copy. Explain the verifier error before continuing.
+
+\section{What we are building}
+We call our small teaching language cMLIR. It borrows a few C constructs. A Python front end reads a complete function and emits textual MLIR. A C++ driver uses the MLIR C API to read and verify the module, then uses C++ passes to lower it. A C program calls the compiled function. Each language has a different job. The C API is an interface to MLIR, independent of which language the input resembles.
+
+\begin{center}
+\begin{tikzpicture}
+\node[box] (a) at (0,0) {Source\\\code{.cm}};
+\node[box] (b) at (4,0) {Python parser\\syntax tree};
+\node[box] (c) at (9,0) {Structured MLIR\\\code{arith}, \code{scf}, \code{func}};
+\node[box] (d) at (9,-2) {Control flow\\\code{cf.br}, \code{cf.cond_br}};
+\node[box] (e) at (4,-2) {LLVM dialect\\MLIR operations};
+\node[box] (f) at (0,-2) {LLVM IR\\\code{.ll}};
+\node[box] (g) at (0,-4) {Native code\\\code{f}};
+\node[box] (h) at (4,-4) {C driver\\one input per line};
+\node[box] (i) at (9,-4) {Python tests\\compare answers};
+\draw[flow] (a)--(b);
+\draw[flow] (b)--node[above,font=\small]{emit}(c);
+\draw[flow] (c)--node[right,font=\small]{lower}(d);
+\draw[flow] (d)--(e);
+\draw[flow] (e)--node[above,font=\small]{export}(f);
+\draw[flow] (f)--node[right,font=\small]{Clang}(g);
+\draw[flow] (h)--node[above,font=\small]{calls}(g);
+\draw[flow] (h)--node[above,font=\small]{results}(i);
+\end{tikzpicture}
+\end{center}
+The upper path shows compilation. Below it, the C harness invokes the generated code. A Python test computes a separate expected answer. Keeping those two calculations independent helps catch mistakes in translation.
+
+\section{Build once and inspect the evidence}
+The lab expects the local LLVM build, including MLIR libraries and generated headers, Python 3 and the LLD linker. Its driver can run before standalone MLIR command-line tools are available. Use the repository root as your starting directory.
+\begin{lstlisting}
+./02-cmlir/run.sh
+printf '%s\n' -2 0 4 5 | 02-cmlir/out/squares/f
+\end{lstlisting}
+Read the output vertically. The four results should be 0, 0, 14 and 30. The last two differ by $4^2$. Why? Increasing the exclusive bound by one adds exactly the previous bound squared. This gives us a check without computing the entire sum.
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+File in \path{02-cmlir/out/squares/} & Question to ask\\
+\midrule
+\code{source.mlir} & Which value initializes the total?\\
+\code{cfg.mlir} & Where is the edge that repeats the loop?\\
+\code{low.mlir} & Which block accepts two arguments?\\
+\code{f.ll} & Which phi receives the sum?\\
+\code{f} & What happens for a negative bound?\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The shell script has three different kinds of check. A diff against readable reference files detects an unexpected change in emission. The LLVM verifier checks structure. Executing the program checks behavior. Renaming a temporary can fail the first test while preserving the other two. Returning a wrong but well-typed operand can pass the verifier.
+
+\section{Specify the language before writing a parser}
+The grammar below reuses Tiny expressions with general variable names. Punctuation in quotes is literal. Braces outside quotes indicate repetition.
+\begin{lstlisting}
+function = "int f(int x)" "{" { binding | loop } finish "}"
+binding  = "int" name "=" expr ";"
+finish   = return | "if" "(" expr "<" expr ")" return "else" return
+return   = "return" expr ";"
+loop     = "for" "(" "int" i "=" "0" ";" i "<" bound ";"
+           i "=" i "+" "1" ")" "{" acc "=" expr ";" "}"
+\end{lstlisting}
+The header is a sequence of tokens. Spaces may vary. The three appearances of i in the test and update refer to the declared index. The bound is an existing name. The accumulator is an existing local distinct from the bound. The index is fresh and goes out of scope at the closing brace. The loop body has exactly one assignment. A final conditional has two returning arms. General C constructs such as pointers, function calls, arbitrary assignment and early loop exits are outside the grammar.
+
+All values are 32-bit integers. The compiler accepts decimal literals from zero through $2^{31}-1$. Arithmetic wraps modulo $2^{32}$ and comparison interprets the result as signed. This gives a precise answer even for overflow. Do not infer the overflow rules of C from this example.
+
+\section{Build a statement around an expression}
+\lstinputlisting[language=Python,firstline=9,lastline=25]{02-cmlir/cmlir.py}
+The inherited expression parser stops when the next token has no binary precedence. At a semicolon it leaves the delimiter untouched. The surrounding statement consumes it. At the less-than sign in a test it likewise returns the left expression. The conditional parser can then require the comparison and parse the right side.
+
+Suppose the source is \code{int delta = x - 4;}. Reading the declaration produces the following structure. Offsets have been omitted here.
+\begin{lstlisting}
+('let', 'delta', ('-', ('name', 'x'), ('int', '4')))
+\end{lstlisting}
+The compiler visits the initializer before binding the new name. A reference in its own initializer therefore fails lookup. A repeated declaration fails separately. The emitter uses a dictionary from source spellings to SSA names. For each computed value, it increments a counter to obtain a new name, appends a definition, and returns the name to its caller.
+\lstinputlisting[language=Python,firstline=85,lastline=109]{02-cmlir/cmlir.py}
+\try
+Change the source in a scratch file to \code{int delta = delta + 1; return delta;} inside the function. Which operation will be missing from the printed output?
+\answer No completed module is printed. Lookup fails while visiting the initializer. Building the text in memory first prevents a partial module from being mistaken for a successful compilation.
+
+\chapter{Four programs, four ways values travel}
+\section{Example 1: multiply before adding}
+\lstinputlisting[language=C]{02-cmlir/examples/scale.cm}
+\lstinputlisting{02-cmlir/examples/scale.mlir}
+Read the body from the bottom upward once. The return needs the sum. The sum needs a product and the number two. The product needs three and the parameter. Now simulate the forward order for $x=5$.
+
+\begin{center}
+\begin{tikzpicture}
+\node[box] (x) at (0,1) {$x=5$};
+\node[box] (t) at (0,-1) {constant 3};
+\node[box] (p) at (3,0) {multiply\\15};
+\node[box] (k) at (3,-1.6) {constant 2};
+\node[box] (s) at (6,0) {add\\17};
+\node[box] (r) at (9,0) {return 17};
+\draw[flow] (x)--(p);
+\draw[flow] (t)--(p);
+\draw[flow] (p)--(s);
+\draw[flow] (k)-|(s);
+\draw[flow] (s)--(r);
+\end{tikzpicture}
+\end{center}
+Each arrow represents a use. It carries a value even though the source code never declares a variable for the intermediate product. The multiplication and the independent constant two could be emitted in either order. The addition must follow both. This partial order is an important freedom for later scheduling.
+
+\begin{lstlisting}
+cd 02-cmlir
+python3 cmlir.py examples/scale.cm
+cat out/scale/f.ll
+printf '%s\n' -2 5 | out/scale/f
+\end{lstlisting}
+Remain in the lab directory for the rest of this chapter. Try changing the parentheses to \code{3*(x+2)} in a scratch file. The result at five becomes 21. The addition must now precede the multiplication.
+
+\newpage
+\section{Example 2: one definition with two uses}
+\lstinputlisting[language=C]{02-cmlir/examples/distance.cm}
+\lstinputlisting{02-cmlir/examples/distance.mlir}
+The variable delta measures displacement from four. Its square is a distance squared. At $x=1$ the displacement is $-3$, and at $x=7$ it is 3. Both answers are 9. Include a test at four, where a mistaken plus sign is easy to spot.
+
+\begin{center}
+\begin{tikzpicture}
+\node[box] (a) at (0,0) {subtract four\\delta};
+\node[box] (b) at (5,0) {multiply};
+\node[box] (c) at (9,0) {return};
+\draw[flow] (a.north east) to[bend left=30] node[above,font=\small]{operand 0} (b.north west);
+\draw[flow] (a.south east) to[bend right=30] node[below,font=\small]{operand 1} (b.south west);
+\draw[flow] (b)--(c);
+\end{tikzpicture}
+\end{center}
+There is one subtraction and one multiplying user. The two operands of that user represent two uses. Count the percent names on the multiplication line. The first is the definition. The next two refer to the same earlier value.
+
+\begin{lstlisting}
+../01-branches/out/inspect out/distance/f.ll
+printf '%s\n' 1 4 7 | out/distance/f
+\end{lstlisting}
+The inspector from Lab 1 should show two uses for the subtraction. A compiler could implement the declaration as a stack allocation, store and two loads. Here the binding never changes, so mapping the name directly to the SSA value avoids all four memory operations.
+
+\try
+What would the current emitter do with \code{return (x-4)*(x-4);}?
+\answer It would emit two subtractions. Each syntax subtree is visited independently. Common subexpression elimination can recover the sharing if both computations are equivalent and the chosen definition reaches both uses.
+
+\newpage
+\section{Example 3: choose a result with regions}
+\lstinputlisting[language=C]{02-cmlir/examples/absolute.cm}
+\lstinputlisting{02-cmlir/examples/absolute.mlir}
+The comparison returns one bit. The conditional operation returns an integer. Confusing the two types is a common first mistake. Both arms must yield an integer matching the conditional result. Yield hands control and a value back to the enclosing structured operation. The enclosing function returns just once.
+
+\begin{center}
+\begin{tikzpicture}
+\node[box] (a) at (0,0) {signed $x<0$};
+\node[box] (b) at (-3,-1.65) {then region\\yield $0-x$};
+\node[box] (c) at (3,-1.65) {else region\\yield $x$};
+\node[box] (d) at (0,-3.35) {join with one argument};
+\node[box] (e) at (0,-4.65) {return argument};
+\draw[flow] (a)--node[left]{true\quad}(b);
+\draw[flow] (a)--node[right]{\quad false}(c);
+\draw[flow] (b)--(d);
+\draw[flow] (c)--(d);
+\draw[flow] (d)--(e);
+\end{tikzpicture}
+\end{center}
+For $x=-7$ only the left arm executes. For $x=0$ the right arm executes. An incorrect implementation might compute both arms and choose afterward. This can preserve pure arithmetic results yet become invalid when a future language adds observable effects.
+
+\subsection*{From two returns to one result}
+\lstinputlisting[language=Python,firstline=111,lastline=123]{02-cmlir/cmlir.py}
+Both source arms end in a return. Since the conditional is the last construct, we can instead yield their values into a single function return. This translation would be insufficient for an early return buried inside an arbitrary loop. That case requires representing the fact that execution leaves the function.
+
+\begin{lstlisting}
+cat out/absolute/cfg.mlir
+cat out/absolute/low.mlir
+cat out/absolute/f.ll
+\end{lstlisting}
+Find the following pieces in the output. The excerpt omits intermediate labels and instructions.
+\begin{lstlisting}
+// CFG dialect, from distinct predecessor blocks
+cf.br ^bb3(%1 : i32)
+cf.br ^bb3(%arg0 : i32)
+^bb3(%2: i32):
+
+// LLVM dialect, still a block argument
+^bb3(%4: i32):
+
+; LLVM IR, incoming pairs instead
+%7 = phi i32 [ %0, %5 ], [ %4, %3 ]
+\end{lstlisting}
+Follow the incoming blocks instead of matching numbers across files. Printers renumber values. The edge from the negative case carries the subtraction. The other edge carries the parameter unchanged.
+
+\try
+What does the function print for the most negative signed 32-bit input?
+\answer Negating $-2147483648$ gives the mathematical number $2147483648$. That pattern prints as $-2147483648$ under our signed wrapping convention. A library promising a nonnegative answer for every input would need a wider result, an unsigned result or a specified error case.
+
+\newpage
+\section{Example 4: carry a sum across iterations}
+\lstinputlisting[language=C]{02-cmlir/examples/squares.cm}
+\lstinputlisting{02-cmlir/examples/squares.mlir}
+The source updates s repeatedly. In SSA the body receives a different incoming value on each iteration. Read the loop header in small pieces.
+\begin{enumerate}
+\item The first zero initializes s. The other zero starts the index. Sharing the constant would be legal, but their roles differ.
+\item The step is positive one. The bound x is exclusive. A negative or zero bound executes no iterations.
+\item The index is the first name after \code{scf.for}. The argument in \code{iter_args} represents the incoming sum. Its initializer is the pre-loop zero.
+\item The arrow identifies the result type. The final \code{: i32} specifies the induction type. These type annotations have different jobs.
+\item The yield becomes the next incoming sum. On exit the loop result is visible outside the region. The index and body argument cease to be visible.
+\end{enumerate}
+
+\begin{center}
+\begin{tabular}{rrrrr}
+\toprule
+$i$ & Incoming sum & $i^2$ & Outgoing sum & Next $i$\\
+\midrule
+0 & 0 & 0 & 0 & 1\\
+1 & 0 & 1 & 1 & 2\\
+2 & 1 & 4 & 5 & 3\\
+3 & 5 & 9 & 14 & 4\\
+4 & 14 & 16 & 30 & 5\\
+\bottomrule
+\end{tabular}
+\end{center}
+At bound five the next test fails. The result is 30. No term involving $5^2$ belongs to the sum.
+
+\subsection*{Replace repeated assignment with a recurrence}
+\lstinputlisting[language=Python,firstline=125,lastline=141]{02-cmlir/cmlir.py}
+Before the loop, the symbol table maps s to its initializer. While generating the body the same source name maps to the carried argument. After generation it maps to the result of the entire operation. Forgetting the final update would return zero for every bound. That bad program could still pass verification.
+
+\begin{center}
+\begin{tikzpicture}
+\node[box] (a) at (0,0) {entry\\$(0,0)$};
+\node[box] (b) at (0,-1.8) {header $(i,s)$\\$i<x$?};
+\node[box] (c) at (0,-3.8) {body\\$(i+1,s+i^2)$};
+\node[box] (d) at (4,-1.8) {exit\\return $s$};
+\draw[flow] (a)--(b);
+\draw[flow] (b)--node[right]{true}(c);
+\draw[flow] (b)--node[above]{false}(d);
+\draw[flow] (c.west)--(-3,-3.8) |- (b.west);
+\node[font=\small,anchor=east] at (-3,-2.8) {backedge};
+\end{tikzpicture}
+\end{center}
+The loop invariant at the header is $s=\sum_{j=0}^{i-1} j^2$ modulo $2^{32}$. Entry establishes it. The body adds exactly the missing term. The exit therefore returns the required sum for a nonnegative bound. This reasoning proves the entire family of iterations, including zero trips.
+
+\subsection*{Find the recurrence in LLVM IR}
+\begin{lstlisting}
+%3 = phi i32 [ %9, %6 ], [ 0, %1 ]
+%4 = phi i32 [ %8, %6 ], [ 0, %1 ]
+%5 = icmp slt i32 %3, %0
+br i1 %5, label %6, label %10
+
+6:
+  %7 = mul i32 %3, %3
+  %8 = add i32 %4, %7
+  %9 = add nsw i32 %3, 1
+  br label %2
+\end{lstlisting}
+The first phi supplies the index. The second supplies the sum. Both start at zero, so identify them by following their uses. The index participates in the signed comparison and the square. The sum feeds the addition. Observe that the counter increment carries a no-signed-wrap promise while the sum does not. The largest executing index is strictly below a signed 32-bit bound, so incrementing by one is safe. Nothing gives the running sum that guarantee.
