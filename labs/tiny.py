@@ -1,7 +1,7 @@
 """Compile a one-variable expression to LLVM IR or MLIR."""
 import sys
 
-def lex(source):
+def lex(source, punctuation=''):
     i = 0
     while i < len(source):
         start = i
@@ -21,7 +21,7 @@ def lex(source):
             kind = 'name'
             while i < len(source) and (source[i].isalnum() or source[i] == '_'):
                 i += 1
-        elif c in '+-*()':
+        elif c in '+-*()' + punctuation:
             kind = c
         else:
             raise ValueError(f'unexpected {c!r} at {start}')

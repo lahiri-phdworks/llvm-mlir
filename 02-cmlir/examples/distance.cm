@@ -1,0 +1,4 @@
+int f(int x) {
+  int delta = x - 4;
+  return delta * delta;
+}
