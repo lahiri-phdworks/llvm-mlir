@@ -187,7 +187,7 @@ Run `./labs/check.sh` for Tiny, TableGen, the LLVM rewrite and the branch lab. R
 
 ## GitHub Actions
 
-The [LLVM and MLIR workflow](.github/workflows/llvm.yml) runs on pushes, pull requests and manual dispatch. It uses Ubuntu 26.04 packages for LLVM 21 inside a container, checks both standalone MLIR tools, then runs all three lab scripts. A failure in any required tool, compiler, verifier or result comparison fails the job. No job commits build products.
+The [LLVM and MLIR workflow](.github/workflows/llvm.yml) runs on pushes, pull requests and manual dispatch. It uses Ubuntu 26.04 packages for LLVM 21 inside a container, checks both standalone MLIR tools, then runs all four labs. [Lab 4](04-kernel-cpp/README.md) uses CMake, Ninja and CTest to build and test the C++ drivers. CI compares their demo output with Lab 3’s Python output and reports both checks in the job summary. A failure in any required tool, compiler, verifier or result comparison fails the job. No job commits build products.
 
 The scripts default to your local build. Set `LLVM_BUILD` to a different matching prefix and `MLIR_INCLUDE` to the directory containing the mlir and mlir-c headers if using installed libraries. Start with a fresh out directory when switching toolchains.
 

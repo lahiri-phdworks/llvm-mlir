@@ -23,7 +23,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates git build-essential python3 clang-21 llvm-21-dev \
+            ca-certificates git build-essential cmake ninja-build python3 clang-21 llvm-21-dev \
             lld-21 libmlir-21-dev mlir-21-tools
           echo "$LLVM_BUILD/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
@@ -31,6 +31,9 @@ jobs:
           persist-credentials: false
       - name: Check tools required for the complete MLIR path
         run: |
+          cmake --version
+          ninja --version
+          test -r "$MLIR_INCLUDE/mlir/ExecutionEngine/CRunnerUtils.h"
           "$LLVM_BUILD/bin/llvm-config" --version
           "$LLVM_BUILD/bin/mlir-opt" --version
           "$LLVM_BUILD/bin/mlir-translate" --version
@@ -38,17 +41,28 @@ jobs:
         run: ./labs/check.sh
       - name: Compile the cMLIR driver and run all four Lab 2 examples
         run: ./02-cmlir/run.sh
-      - name: Lower and execute the four native MLIR kernels
+      - name: Lab 3 – Test native MLIR kernels with Python
         run: ./03-kernels/run.sh
-      - name: Show example inputs and native results
-        run: python3 03-kernels/demo.py
+      - name: Lab 4 – Build C++ drivers and run CTest
+        id: cpp
+        run: ./04-kernel-cpp/run.sh
+      - name: Compare Python and C++ demo outputs
+        id: parity
+        run: |
+          python3 03-kernels/demo.py > 03-kernels/out/demo.txt
+          ./04-kernel-cpp/out/driver > 04-kernel-cpp/out/demo.txt
+          cat 03-kernels/out/demo.txt
+          diff -u 03-kernels/out/demo.txt 04-kernel-cpp/out/demo.txt
+          echo "All four demo outputs match."
       - name: Summarize the lab run
         if: always()
         run: |
           {
             echo "## LLVM and MLIR labs"
             echo "Job status: ${{ job.status }}"
-            for dir in 01-branches/out 02-cmlir/out 03-kernels/out; do
+            echo "- Lab 4 build and CTest: ${{ steps.cpp.outcome }}"
+            echo "- Python and C++ output comparison: ${{ steps.parity.outcome }}"
+            for dir in 01-branches/out 02-cmlir/out 03-kernels/out 04-kernel-cpp/out; do
               if [ -d "$dir" ]; then
                 echo "- $dir generated $(find "$dir" -name '*.ll' | wc -l) LLVM IR files"
               fi
