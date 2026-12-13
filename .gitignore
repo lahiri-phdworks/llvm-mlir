@@ -1,0 +1,12 @@
+.tools/
+**/out/
+/build/
+*.pdf
+*.aux
+*.log
+*.toc
+*.fls
+*.fdb_latexmk
+*.o
+*.bc
+__pycache__/

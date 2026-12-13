@@ -1,0 +1,161 @@
+\part{Designing with MLIR}
+\chapter{Why keep more than one level of IR?}
+\section{A question about a matrix}
+A matrix is a rectangular array. Transposing it exchanges rows and columns. Take
+\[
+A=\begin{pmatrix}1&2&3\\4&5&6\end{pmatrix},\quad
+A^T=\begin{pmatrix}1&4\\2&5\\3&6\end{pmatrix}.
+\]
+Transposing twice returns A because entry $(i,j)$ moves to $(j,i)$ and back. If the compiler sees two pure transpose operations, it can recognize this identity directly. Imagine it instead sees nested loops, address calculations, temporary buffers and stores. It must now establish which buffers overlap, which elements move where and whether the intermediate writes are observable. Translating early can make a simple proof expensive.
+
+MLIR stands for Multi-Level Intermediate Representation. It supplies common infrastructure for defining operations, checking them, storing them in memory, printing them and rewriting them. The compiler designer decides how long to preserve each concept. Matrix operations can coexist with integer arithmetic and function calls. Lowering replaces a concept with more explicit implementation steps.
+
+\section{What a dialect contributes}
+A dialect is a namespace plus definitions and behavior. It can introduce operations, types and attributes. Several dialects can cooperate in one function. The prefix before the dot usually tells you which dialect defines an operation.
+
+\begin{tabular}{@{}ll@{}}
+\toprule
+Dialect & Information still visible\\
+\midrule
+\code{func} & Functions, calls and returns\\
+\code{arith} & Typed constants, arithmetic and comparisons\\
+\code{scf} & Structured loops and conditional regions\\
+\code{cf} & Branches between blocks\\
+\code{tensor} & Shaped values and slices\\
+\code{linalg} & Structured computations such as matrix products\\
+\code{memref} & Addressable buffers, indices and views\\
+\code{vector} & Groups of elements operated on together\\
+\code{llvm} & Operations close to LLVM IR\\
+\bottomrule
+\end{tabular}
+
+An array compiler might preserve a matrix product until it chooses tile sizes. A smaller language with only scalar arithmetic can use the direct LLVM path from Part II. There is no mandatory sequence through all the dialects.
+
+\section{Emit your first MLIR}
+\begin{lstlisting}
+python3 labs/tiny.py mlir 'x + 2 * 3' > build/f.mlir
+cat build/f.mlir
+\end{lstlisting}
+\lstinputlisting{labs/f.mlir}
+Our AST, parser and type checker stayed the same. Look at the constant case in the emitter. In this dialect the addition consumes two SSA operands, so even a known literal gets an operation producing a value. The constant's integer payload is stored in the operation. LLVM IR allows a constant directly as an operand.
+\try
+Which form makes it simplest to recognize the identity $A^{TT}=A$? What fact would be lost by replacing two transposes with a single buffer reference if callers could mutate the result?
+\answer The identity is visible in tensor operations. A fresh mutable copy can have a different observable identity from the original buffer. Sharing it can let a write unexpectedly change A.
+
+\chapter{Operations, regions, blocks and values}
+\section{Inside one operation}
+Read the multiplication in the previous listing. Its name is \code{arith.muli}. It takes two values and produces one. The result type is a signless 32-bit integer. The operation defines the interpretation. An operation may have zero or many results. For example a return transfers its operands to the caller without producing a local result.
+
+A value comes from an operation result or a block argument. Its type constrains legal uses. An attribute records compile-time information, for example the number inside a constant. Properties provide operation-specific storage for inherent data. A location records provenance so diagnostics can point into source. An operand is a use of a value. A name printed with a percent sign is a convenient textual handle and can change when printing.
+
+\begin{lstlisting}
+"$L/mlir-opt" build/f.mlir --mlir-print-op-generic
+\end{lstlisting}
+Run commands using MLIR tools once they exist under the local bin directory. The generic printer exposes the operand list and function-like input and output types. For example, ignoring optional metadata, a multiplication can look like this.
+\begin{lstlisting}
+%r = "arith.muli"(%a, %b) : (i32, i32) -> i32
+\end{lstlisting}
+The shorter syntax is provided by the operation's assembly format. Parsing either form produces the same kind of in-memory operation. The tool can supply an implicit top-level module.
+
+\section{Containment versus control}
+An operation can own regions. A region contains blocks. A block contains operations. Nesting repeats. A function owns a body region. A loop operation inside that function can own its own body region. The parent operation defines what executing a nested region means. A loop can run its body many times. An uncalled function body may never run.
+
+\lstinputlisting{01-branches/adjust.mlir}
+Read the caret names as block labels. Both incoming branches provide a value to the join block. The argument there introduces a new local SSA name. Each predecessor must supply the right number of arguments with matching types. LLVM IR expresses this same selection using a phi in the destination.
+
+Trace input $-2$. The comparison is false. The no block produces $-5$ and passes it into the join. Only the argument named result is needed there. At translation time the compiler must associate each incoming value with its predecessor. Open \path{mlir/lib/Target/LLVMIR/ModuleTranslation.cpp} and find \code{connectPHINodes}. Why wait until blocks have been mapped? A loop can supply a value from a block that appears later in the file.
+
+\section{Reading the framework}
+Open \path{mlir/include/mlir/IR/Operation.h}. Search for \code{getNumRegions}, \code{getOperands} and \code{getResults}. In \path{mlir/include/mlir/IR/Value.h} find \code{BlockArgument} and \code{OpResult}. A typed operation wrapper offers named accessors on the same underlying operation. Generic tooling can walk operations without knowing every dialect.
+\try
+Remove the integer argument from exactly one branch in a scratch copy. Predict whether parsing or verification will complain.
+\answer The branch syntax can describe a successor without arguments. Its interface with this particular block is invalid. The verifier can detect the mismatch once both sides are known.
+
+\chapter{Loops as values}
+\section{A calculation by hand}
+We want the sum of the integers from zero up to but excluding $n$. Take $n=4$. Start with zero. Each iteration receives a running total and passes out a new total.
+\[
+\begin{array}{c|c|c}
+ i&\text{incoming}&\text{outgoing}\\ \hline
+ 0&0&0\\1&0&1\\2&1&3\\3&3&6
+\end{array}
+\]
+\lstinputlisting{labs/sum.mlir}
+The \code{index} type represents indices with a width determined during lowering. The loop uses a half-open interval with positive step one. The induction variable is an index. We cast it to the accumulator's type before adding. The \code{iter_args} clause pairs the body argument with its initial value. The yield supplies the next value. At termination the final value becomes the result of the loop operation. A zero-trip loop returns its initial value.
+
+\section{Derive the invariant}
+Before iteration $i$, the accumulator equals $0+1+\cdots+(i-1)$ modulo $2^{32}$. It holds initially because the empty sum is zero. Adding $i$ gives the required sum for the next iteration. On exit the result is $n(n-1)/2$ modulo $2^{32}$ for nonnegative n. This proof also exposes a trap. Multiplying in 32 bits before dividing by two may discard a bit needed by the division. At $n=65537$, the exact product is $4295032832$. Wrapping gives 65536 and halving gives 32768. The true sum is 2147516416.
+
+\section{Lower a loop to branches}
+\begin{lstlisting}
+"$L/mlir-opt" labs/sum.mlir --convert-scf-to-cf -o build/cfg.mlir
+cat build/cfg.mlir
+\end{lstlisting}
+Sketch the expected CFG before opening the file. The following is pseudocode.
+\begin{lstlisting}
+entry:  jump header(0, 0)
+header(i, s):
+    if i < n jump body else jump exit(s)
+body:
+    next = s + cast(i)
+    jump header(i + 1, next)
+exit(total):
+    return total
+\end{lstlisting}
+The edge returning to the header is a backedge. Its arguments implement the recurrence. Translating the header arguments to LLVM IR requires two phis here, one for i and one for s. A subsequent optimizer might simplify them.
+\try
+Change the initial sum to five. Predict results for zero and four trips.
+\answer Five and eleven. In the zero-trip case no yield executes. The initial operand still supplies the loop result.
+
+\chapter{Canonicalization and pattern rewriting}
+\section{Three transformations to distinguish}
+Folding computes a known result or reuses an existing value. A canonicalization pattern can restructure operations into a preferred form. Common subexpression elimination (CSE) shares equivalent computations when dominance and effects permit it.
+\begin{lstlisting}
+python3 labs/tiny.py mlir '(x+1)*(x+1)' > build/twice.mlir
+"$L/mlir-opt" build/twice.mlir --cse
+"$L/mlir-opt" build/f.mlir --canonicalize --cse
+\end{lstlisting}
+Count constants and additions before and after. Read the data dependencies even if SSA names have changed. A canonicalizer applies available patterns and folding within configured limits. Compilers must remain correct when optional cleanup does not run.
+
+\section{Read a real rewrite}
+Open \path{mlir/examples/toy/Ch3/mlir/ToyCombine.cpp}. Look for the pattern named \code{SimplifyRedundantTranspose}. Work through the following sequence with the matrix from Chapter 11.
+\begin{enumerate}
+\item The root is an outer Toy transpose. Retrieve its operand.
+\item Ask for the operation defining that value, restricted to a Toy transpose. A function argument has no defining operation. In that case the match fails.
+\item On success obtain the inner transpose's original operand. Replace the outer result through the pattern rewriter. The rewriter tracks changes for the driver.
+\item The inner operation can still have other consumers. It is safe to remove it only if no needed results or effects remain.
+\end{enumerate}
+For an arbitrary permutation, two transposes need not cancel. If the first maps axes by $p$ and the second by $q$, require their composition to be the identity. Repeating the cyclic permutation $(0,1,2)\mapsto(1,2,0)$ twice leaves $(2,0,1)$. A rewrite justified for a fixed reversal cannot be generalized blindly.
+
+\section{Termination and profitability}
+Removing a redundant pair decreases the number of transpose operations. If you also register the reverse expansion, a greedy driver can cycle. Pick a direction with a decreasing measure. Pattern benefit helps prioritize competing matches. It cannot establish correctness. Likewise moving an expensive operation out of a rarely taken branch can cost more even if semantically legal.
+\try
+If the inner transpose feeds both an outer transpose and a print, what survives?
+\answer Replace uses of the outer result with the original input. Keep the inner result for the print. Removing both unconditionally would break the remaining use.
+
+\chapter{Dialect conversion and translation}
+\section{A contract for each stage}
+A conversion target defines which operations may remain. A rewrite pattern supplies an implementation for a source operation. A type converter describes how values change representation. These are separate questions. Declaring an operation illegal does not provide its replacement.
+
+Suppose a source type describes a two-dimensional tensor. Converting it to a memory reference changes the type of operands at every consumer. A conversion pattern can use an adaptor to see remapped operands. Function arguments, results, calls and returns must agree. If one end still expects a tensor, an explicit bridge or another conversion is needed. An unrealized conversion cast can temporarily record a mismatch. It has no general executable meaning.
+
+\section{Follow the Toy compiler}
+Open \path{mlir/examples/toy/Ch5/mlir/LowerToAffineLoops.cpp}. Find the conversion target in \code{ToyToAffineLoweringPass}. The pass allows affine, arithmetic, function, builtin and memory-reference dialects. It marks the Toy dialect illegal with a special rule for printing. A Toy print can remain when its operands no longer have tensor types. This is dynamic legality.
+
+Partial conversion must eliminate explicitly illegal operations but can leave operations with unknown legality. Full conversion requires every remaining operation to be legal under the target. Find \code{applyPartialConversion} and the failure path. Then read \path{mlir/examples/toy/Ch6/mlir/LowerToLLVM.cpp} to see the next stage.
+
+\section{Run both paths}
+\begin{lstlisting}
+"$L/mlir-opt" build/f.mlir --convert-to-llvm -o build/low.mlir
+cat build/low.mlir
+"$L/mlir-translate" --mlir-to-llvmir build/low.mlir -o build/via.ll
+"$L/opt" -passes=verify -disable-output build/via.ll
+"$L/clang" labs/main.c build/via.ll -o build/via
+./build/via
+\end{lstlisting}
+The LLVM dialect still uses MLIR operations, regions and block arguments. Translation builds actual LLVM IR. The function name, calling convention, input width and return width must agree with the C driver. Compare the four outputs with Chapter 1. A direct textual diff may show changed names, metadata or constants even when results agree.
+
+If translation reports an unsupported operation, inspect the last MLIR file. Identify its dialect and decide whether a lowering is missing or translation support is required. For the loop example, convert structured control flow first. For tensors, decide storage and shape representation before requesting low-level code.
+\try
+Would an unknown high-level operation necessarily make partial conversion fail?
+\answer It depends on legality. An explicitly illegal operation must be legalized. An operation outside the stated legality rules can remain in a partial conversion and cause a later stage to fail.

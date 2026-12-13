@@ -1,0 +1,54 @@
+\documentclass[11pt,oneside,openany]{book}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,amsmath,booktabs,xcolor,listings}
+\usepackage[a4paper,margin=27mm,headheight=15pt]{geometry}
+\usepackage[colorlinks,linkcolor=teal,urlcolor=teal]{hyperref}
+\definecolor{ink}{HTML}{143252}
+\definecolor{paper}{HTML}{F0F5F7}
+\lstset{basicstyle=\small\ttfamily,columns=fullflexible,keepspaces=true,
+breaklines=true,backgroundcolor=\color{paper},showstringspaces=false,
+frame=single,rulecolor=\color{paper},framesep=5pt,xleftmargin=6pt,xrightmargin=6pt}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\try}{\section*{Try it before reading on}}
+\newcommand{\answer}{\par\medskip\noindent\textbf{Check your reasoning.} }
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setcounter{tocdepth}{0}
+\setlength{\emergencystretch}{3em}
+\raggedbottom
+\begin{document}
+\frontmatter
+\begin{titlepage}
+\color{ink}
+{\large COMPILER ENGINEERING \hfill LABORATORY EDITION}
+\vspace*{37mm}
+
+{\Huge\bfseries From Characters to Machine Code\par}
+\vspace{5mm}
+{\LARGE Learning LLVM and MLIR by building a compiler\par}
+\vspace{18mm}
+{\color{teal}\hrule}
+\vspace{12mm}
+{\Large\ttfamily x + 2 * 3\par}
+\vspace{5mm}
+{\Large\ttfamily add(x, mul(2, 3))\par}
+\vspace{5mm}
+{\Large\ttfamily \%v0 = mul i32 2, 3\\
+\%v1 = add i32 \%x, \%v0\par}
+\vfill
+One expression, two intermediate representations, one observable result.
+
+\textit{Includes a working front end, an LLVM C++ inspector and guided source readings.}
+\end{titlepage}
+\tableofcontents
+\mainmatter
+\input{chapters/frontend}
+\input{chapters/llvm}
+\input{chapters/mlir}
+\input{chapters/advanced}
+\appendix
+\chapter{The complete Tiny compiler}
+\lstinputlisting[language=Python,numbers=left,numberstyle=\tiny]{labs/tiny.py}
+\chapter{The LLVM inspector}
+\lstinputlisting[language=C++,numbers=left,numberstyle=\tiny]{01-branches/inspect.cpp}
+\end{document}

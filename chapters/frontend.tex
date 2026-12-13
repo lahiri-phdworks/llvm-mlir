@@ -1,0 +1,162 @@
+\part{Reading a program}
+\chapter{What does a compiler promise?}
+Imagine a calculator with one input box called $x$. You type \code{x + 2 * 3} once. Each time you enter a number, you expect the calculator to add six. For $x=4$ you expect ten. A compiler can prepare the calculation once and produce code that works for every allowed input. This distinction between what we know now and what we learn later drives much of optimization.
+
+A programming language defines both \emph{syntax}, which arrangements are permitted, and \emph{semantics}, what they mean. A compiler translates a program between languages while respecting those rules. An interpreter can evaluate the rules directly. A just-in-time compiler (JIT) translates code while the host program runs.
+
+\section{From switches to integers}
+A bit has two states, written 0 and 1. In binary the place values from right to left are $1,2,4,8,\ldots$. Thus $0110_2=4+2=6$. A byte usually holds eight bits. With four bits there are $2^4=16$ patterns. Adding one to $1111_2$ produces $10000_2$. Keeping only four bits leaves zero. This is arithmetic modulo 16.
+
+The same bits can carry different meanings. With four-bit two's complement the highest place has weight $-8$, so $1111_2=-8+4+2+1=-1$. Unsigned interpretation gives 15. Addition produces the same low bits in either interpretation. Comparisons need a choice. Is $1111_2$ greater than $0001_2$? Yes unsigned, no signed. Remember this when we meet \code{sgt}.
+
+A processor has registers, small named storage locations, and memory addressed by numbers. An instruction can read registers, add their contents, and write a register. A program counter determines which instruction executes next. Branches change that choice. Machine code encodes such instructions as bytes. Assembly gives them readable names.
+
+\section{A map of the course}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Representation & Question it answers \\
+\midrule
+Characters & What did the author type?\\
+Tokens & Where does each word or symbol end?\\
+Syntax tree & Which operations belong together?\\
+Checked tree & Are names and types meaningful?\\
+Intermediate representation (IR) & How do values flow between operations?\\
+Target instructions & How can this processor compute the result?\\
+Object file & What bytes and references can a linker combine?\\
+\bottomrule
+\end{tabular}
+
+LLVM is a project containing reusable compiler components. LLVM IR is one language those components share. Clang is a front end for C-family languages. MLIR is a framework for defining and transforming intermediate representations at several levels. A front end can emit LLVM IR directly. Our second route emits MLIR first, so we can see why someone would want that extra step.
+
+\section{Your first run}
+Open a terminal in \code{llvm-works}. Use the same shell for the following chapters. Paths beginning with \code{llvm/}, \code{clang/} or \code{mlir/} in source readings are relative to the source checkout.
+\begin{lstlisting}
+export S="$HOME/llvm-project"
+export L="$HOME/llvm_build/bin"
+mkdir -p build
+"$L/clang" --version
+python3 labs/tiny.py llvm 'x + 2 * 3' > build/f.ll
+"$L/clang" labs/main.c build/f.ll -o build/f
+./build/f
+\end{lstlisting}
+You should see 6, 7, 8 and 9 for inputs 0 through 3. The shell redirects text with \code{>}. Single quotes protect the star from filename expansion. The C driver calls the compiled function four times. Clang may announce that it supplied the host target triple because our tiny file omits a machine description.
+\try
+Change the expression to \code{(x + 2) * 3} and rerun the last three commands. Which input in the driver fails to distinguish the programs?
+\answer At zero both give six. At one the first gives seven and the second gives nine. A test passing at zero alone would conceal a precedence bug.
+
+\chapter{Lexing from first principles}
+\section{A cursor and a contract}
+A lexer, also called a scanner, walks the input and groups characters into tokens. A token has a category, its original text or \emph{lexeme}, and a location. We count character offsets starting at zero. For \code{x + 23} the digit 2 starts at offset 4. Its token covers $[4,6)$, meaning 4 is included and 6 is excluded. Subtract the endpoints to obtain length two.
+\begin{lstlisting}
+python3 labs/tiny.py tokens 'x + 23'
+('name', 'x', 0)
+('+', '+', 2)
+('int', '23', 4)
+('end', '', 6)
+\end{lstlisting}
+Keeping spelling lets diagnostics quote the original text. The spellings 007 and 7 have the same numeric value in Tiny. The end marker gives the parser a predictable answer even when there are no characters left.
+
+\section{Derive the scanner}
+Start in a neutral state. A digit moves us into the integer state. More digits keep us there. On the first non-digit, emit the integer and return to the neutral state without consuming that next character. This is a finite state machine. Its control remembers a state, while the cursor and source retain the spelling.
+
+\begin{tabular}{@{}lll@{}}
+\toprule
+State & Input & Action\\
+\midrule
+Start & space & advance and restart\\
+Start & digit & remember start, enter integer\\
+Integer & digit & advance\\
+Integer & other or end & emit slice, keep cursor\\
+Start & letter or underscore & enter identifier and advance\\
+Identifier & letter, number or underscore & advance\\
+Identifier & other or end & emit slice, keep cursor\\
+\bottomrule
+\end{tabular}
+
+The pattern \code{[0-9]+} describes a nonempty run of ASCII digits. The plus in this pattern means one or more. In the input language the plus sign means addition. Distinguish the language used to describe a scanner from the language it scans.
+\lstinputlisting[language=Python,firstline=4,lastline=29]{labs/tiny.py}
+In Python, \code{yield} hands one item to the caller and suspends the function. The next request resumes at the following statement. The driver collects the items in a list for inspection. Each trip around the outer loop consumes at least one character or raises an error. The scanner therefore terminates. Even though there are nested loops, each consumed character advances the same cursor. For $n$ characters the scan takes $O(n)$ time, meaning work grows at most linearly here.
+
+\section{Where boundaries become difficult}
+The longest valid token rule is often called maximal munch. If you add \code{==} and \code{=}, look for the two-character token first. If you add a keyword \code{let}, scan a full identifier before checking its spelling. Otherwise \code{letter} could split into a keyword and \code{ter}. Keep minus separate from digits so \code{x-2} can be parsed as subtraction. The parser will recognize unary minus where an operand is expected.
+
+Tiny discards spaces and comments beginning with a hash through the end of the line. A formatter would need this discarded information, often called trivia. Tiny counts Python characters. A production diagnostic may need UTF-8 byte offsets, line numbers and display columns, which diverge for tabs and some Unicode characters.
+
+\section{Read a real lexer}
+Open \path{llvm/examples/Kaleidoscope/Chapter2/toy.cpp}. Follow \code{gettok} and find the character held over for the next call. Compare its identifier loop with Tiny. Then search \path{clang/lib/Lex/Lexer.cpp} for \code{LexTokenInternal}. Find how an identifier is dispatched. C-family preprocessing adds another stage where macros and included files can change the token stream.
+\try
+Predict the tokens for \code{12x-3}. Then try \code{12@3}. At which point is the first string rejected?
+\answer The first yields integer 12, name x, minus, integer 3 and end. Parsing rejects the adjacent name at offset 2. The second fails during scanning at offset 2. Tiny has no token for the at sign.
+
+\chapter{Parsing and the shape of meaning}
+\section{Grammar}
+A parser turns a sequence into structure. A grammar describes allowed structures. Here quoted symbols are literal tokens, a vertical bar means a choice and braces mean zero or more repetitions.
+\begin{lstlisting}
+program = sum end
+sum     = product { ("+" | "-") product }
+product = unary { "*" unary }
+unary   = "-" unary | primary
+primary = int | name | "(" sum ")"
+\end{lstlisting}
+The rule for sum asks for complete products. Thus multiplication binds more tightly. Repeated subtraction groups from the left. The grammar consumes a closing parenthesis only if an opening one started that primary. Requiring end prevents a valid prefix such as \code{1} from hiding the rest of \code{1 2}.
+
+\section{Why a tree?}
+A tree has a root and child nodes. Leaves have no children. Each internal node in our abstract syntax tree (AST) represents an operation. Parentheses guide construction and then disappear. Walk the two trees using $x=1$.
+\begin{lstlisting}
+ x + 2 * 3              (x + 2) * 3
+     +                       *
+    / \                     / \
+   x   *                   +   3
+      / \                 / \
+     2   3               x   2
+\end{lstlisting}
+A concrete syntax tree can retain punctuation and grammar rules. An AST keeps the distinctions needed for later analysis. Tiny stores a leaf as a tuple of category, spelling and offset. A binary node stores the operator and two trees. The first field tells you how to read the other two.
+
+\section{Recursive descent and precedence climbing}
+Recursive descent means grammar rules become functions that call one another. Writing \code{sum = sum "+" product} directly as recursion would call sum before consuming anything. This is left recursion. The repeated tail above avoids it. Tiny combines the repeated tails into one function with a minimum operator strength.
+\lstinputlisting[language=Python,firstline=30,lastline=68]{labs/tiny.py}
+A call to \code{expr(m)} reads an initial operand and accepts following operators whose strength is at least $m$. Unknown operators, closing parentheses and end have strength $-1$. The caller retains those tokens. Track which call owns the cursor.
+\begin{enumerate}
+\item At minimum 0 read x. Plus has strength 10, so consume it and ask for the right side with minimum 11.
+\item Read 2. Star has strength 20, enough to enter this right side. Consume it and ask for minimum 21.
+\item Read 3. End cannot continue the expression. Return 3.
+\item The call with minimum 11 builds the product and returns it. The outer call builds the sum.
+\end{enumerate}
+For \code{8-3-2} the second minus has strength 10 and cannot enter the call requiring 11. The outer loop first builds $8-3$, then subtracts 2. The result is 3. A right-associative operator would recurse at its own strength, allowing another equal-strength operator inside. Unary minus takes strength 30 and becomes subtraction from zero.
+
+\section{Failures worth testing}
+\begin{lstlisting}
+python3 labs/tiny.py ast '8-3-2'
+python3 labs/tiny.py ast 'x*(2+3'
+python3 labs/tiny.py ast 'x + * 2'
+\end{lstlisting}
+The second command reaches end at offset 6 while waiting for a closing parenthesis. The third lacks an operand at offset 4. Tiny stops at the first error. A parser for a file of statements could skip to the next semicolon before restarting. Recovery must advance or terminate to avoid reporting the same error forever. Deeply nested parentheses can exhaust Python's call stack even when the input is valid.
+\try
+Read \code{ParseBinOpRHS} in the Kaleidoscope file. Locate \code{TokPrec + 1}. Compare \code{2*-x} and \code{-2*x}. Do they have identical trees?
+\answer Their roots are both multiplication. The first negates x and the second negates 2. They agree under our arithmetic rules. Equal results do not imply identical syntax.
+
+\chapter{Names, types and the meaning of a program}
+\section{A small language specification}
+Tiny has one parameter x of type \code{i32}. Each expression computes a 32-bit pattern. A decimal literal must fit between 0 and $2^{32}-1$. Addition, subtraction and multiplication keep the low 32 bits. Negation means subtraction from zero. These decisions define exactly what the compiler must preserve.
+\begin{lstlisting}
+python3 labs/tiny.py ast 'y + 1'
+python3 labs/tiny.py llvm 'y + 1'
+python3 labs/tiny.py llvm '4294967296'
+\end{lstlisting}
+A name is legal syntax. The semantic checker asks whether that name has a declaration. Tiny accepts only x. It also checks literal bounds. The AST command deliberately stops before checking, so you can isolate which phase rejects a program.
+
+\section{How a type checker reasons}
+Write $\Gamma$ for a table of known names and their types. The statement $\Gamma\vdash e:T$ means that in this table, expression $e$ has type $T$. Establishing everything above a horizontal bar permits the conclusion below.
+\[
+\frac{\Gamma\vdash a:\mathrm{i32}\qquad \Gamma\vdash b:\mathrm{i32}}
+{\Gamma\vdash a+b:\mathrm{i32}}
+\]
+For $x+2$, look up x, check 2, then apply the rule. If we added booleans and a comparison, the comparison could produce \code{i1}. The rule above would reject adding that boolean directly to an integer. An explicit conversion would need a defined meaning.
+
+\section{Extending the language with scopes}
+Imagine \code{let y = x+1 in (let x = 7 in x+y)} with input 2. Evaluate the outer initializer in the existing table. Push a new table containing $y=3$. Push another containing $x=7$. Search from the newest table outward. The inner x hides the parameter while y remains visible. The answer is 10. Pop each table when leaving its scope. A compiler can store a declaration or SSA value in each slot instead of a runtime number.
+
+A subtle bug is to bind the new x before checking its own initializer in \code{let x = x+1 in x}. For nonrecursive bindings the initializer refers to the outer x. With input 2 the result should be 3.
+\try
+Why does Tiny print the literal 4294967295 as $-1$ in its LLVM output? Can we replace \code{x-x} with zero?
+\answer Both spellings describe 32 one bits. Tiny gives every input a concrete bit pattern and its expressions have no side effects, so subtracting a value from itself gives zero. Revisit this question when evaluating an expression might print a message or fail.

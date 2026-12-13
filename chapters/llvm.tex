@@ -1,0 +1,201 @@
+\part{Working inside LLVM}
+\chapter{Generating LLVM IR}
+\section{Read one function completely}
+Restore the original expression before continuing.
+\begin{lstlisting}
+python3 labs/tiny.py llvm 'x + 2 * 3' > build/f.ll
+cat build/f.ll
+\end{lstlisting}
+\lstinputlisting{labs/f.ll}
+The keyword \code{define} introduces a function with a body. The first \code{i32} gives the return type. The at sign identifies a global symbol. The percent sign marks a local name. In the parameter list we promise to accept a 32-bit integer. Within the braces the first instruction multiplies two constants. Its result becomes the second operand of the add. The last instruction transfers control and a value back to the caller.
+
+Trace the function twice. At compilation time we know the product is 6. At run time when x is 3, the sum is 9. The letter v in a local name has no special meaning. Renaming all occurrences of a local consistently leaves the result unchanged.
+
+\section{How the emitter gets the order right}
+Read \code{visit} in Appendix A. It returns an operand spelling. A name returns the argument. A literal can appear directly in an LLVM instruction. A binary expression first visits both children, then appends an instruction and returns its fresh name. This traversal is called postorder. Every operand has been produced by the time its parent needs it.
+\begin{lstlisting}
+expression             return       new instruction
+x                      %x           none
+2                      2            none
+3                      3            none
+2 * 3                  %v0          %v0 = mul i32 2, 3
+x + 2 * 3              %v1          %v1 = add i32 %x, %v0
+\end{lstlisting}
+A useful proof follows the tree. Leaves return the correct bit patterns by construction. Assume both children return the intended operands. A matching LLVM arithmetic instruction computes the required low 32 bits. Its fresh result cannot overwrite a child. By induction the entire expression computes the specified result.
+
+\section{Text, memory and bitcode}
+The text in a file ending in \code{.ll} can be parsed into C++ objects. Bitcode is a compact binary serialization. It still needs translation to target instructions before a processor executes it.
+\begin{lstlisting}
+"$L/opt" -passes=verify build/f.ll -o build/f.bc
+"$L/llvm-dis" build/f.bc -o build/again.ll
+diff -u build/f.ll build/again.ll
+\end{lstlisting}
+A printer can add a module identifier or source filename. A textual difference alone tells you little about execution. The verifier checks structural rules, including operand types. A valid multiplication where you meant addition passes verification. Testing is a separate responsibility.
+\try
+Emit \code{(x+1)*(x+1)}. Count additions. Why two?
+\answer Tiny visits each occurrence independently. The AST is a tree. Sharing a computed value turns this portion into a graph, which we will exploit later.
+
+\chapter{Control flow and single assignment}
+\lstinputlisting[language=C]{01-branches/adjust.c}
+\begin{lstlisting}
+./01-branches/run.sh
+cat 01-branches/out/raw.ll
+cat 01-branches/out/ssa.ll
+\end{lstlisting}
+The script requests unoptimized IR and disables Clang's usual \code{optnone} attribute at this level so later passes can transform it. Read the lines inside the function first. Target descriptions and attributes can wait.
+
+\section{Two graphs on the same program}
+A basic block is a straight-line sequence ending in a terminator. The control-flow graph (CFG) puts a vertex at each block and an edge at each possible transfer. The data-flow graph links values to their consumers. Draw the first with arrows for branches and the second with arrows for operands.
+\begin{lstlisting}
+entry:
+  %cmp = icmp sgt i32 %x, 0
+  br i1 %cmp, label %if.then, label %if.else
+if.then:
+  %add = add nsw i32 %x, 3
+  br label %if.end
+if.else:
+  %sub = sub nsw i32 %x, 3
+  br label %if.end
+if.end:
+  %y.0 = phi i32 [ %add, %if.then ], [ %sub, %if.else ]
+  ret i32 %y.0
+\end{lstlisting}
+\code{icmp sgt} compares signed integers for strict greater-than. Its one-bit result chooses a successor. At zero the condition is false. We enter the else block, compute $-3$, and reach the join from that block. The phi instruction takes the value paired with the incoming edge. It never asks to read the missing value on the other path.
+
+Static single assignment (SSA) gives each named value one definition in the written program. The same instruction in a loop may execute many times. A mutable source variable can correspond to several SSA values. Even raw LLVM IR uses SSA for instruction results. The memory accessed through a pointer can change.
+
+\section{Dominance by counterexample}
+A block A dominates B if every path from entry to B passes through A. The entry dominates the join. The then block fails this test because the else path bypasses it. Within a block an ordinary definition must precede its use. A phi's incoming use is considered on the corresponding edge, which explains why the example works.
+\begin{lstlisting}
+./01-branches/experiment.sh
+\end{lstlisting}
+The script makes a separate broken copy returning the then result directly. The verifier reports that the instruction does not dominate all uses. Repair it on paper by listing both incoming pairs.
+\try
+Exchange the two value names in the phi while keeping their original block labels. Will this simply reverse the answer?
+\answer Verification fails. Each edge would request a value produced only along the other path. To reverse the computation legally, exchange the arithmetic in the branch bodies.
+
+\chapter{Memory, pointers and promotion}
+\section{Addresses and contents}
+Picture memory as numbered bytes. A pointer says where to look. A load observes the contents. A store changes them. This fragment illustrates the lifetime of one local slot inside a function.
+\begin{lstlisting}
+%slot = alloca i32, align 4
+store i32 12, ptr %slot, align 4
+%old = load i32, ptr %slot, align 4
+store i32 19, ptr %slot, align 4
+%new = load i32, ptr %slot, align 4
+\end{lstlisting}
+The pointer stays the same. The first loaded value remains 12. The second is 19. Alignment four promises an address divisible by four. A plain allocation alone gives no initialized integer. Reading an unwritten slot cannot be assumed to give zero.
+
+\begin{lstlisting}
+%p = getelementptr i32, ptr %base, i64 3
+%v = load i32, ptr %p
+\end{lstlisting}
+On this target each array element occupies four bytes. Starting at byte address 1000 gives address 1012 for element three. The first instruction computes an address. The second accesses memory and requires a valid readable element. Opaque pointers use the spelling \code{ptr}. The element type is stated on the address calculation.
+
+\section{Deriving mem2reg}
+Start with the raw branch lab. Each path stores to y. Only a final load asks for its value. If the pointer never escapes and all relevant accesses are suitable direct loads and stores, we can track the current value along each path.
+\begin{enumerate}
+\item Identify promotable allocations in the entry block. Inspect each use. Passing the address to an unknown function can let that function change the slot.
+\item Find blocks containing definitions. At a merge where different definitions can reach a live read, plan a phi.
+\item Walk the dominator tree, remembering the current value. A store updates the remembered value. A load uses it. Supply the current value to each successor's corresponding phi edge.
+\item Remove replaced loads, stores and unused allocations. The resulting SSA names describe data dependencies directly.
+\end{enumerate}
+A dominance frontier of A contains blocks with a predecessor dominated by A where A does not strictly dominate the block itself. In our diamond, the join belongs to the frontier of each arm. Inserted phis are new definitions, so larger graphs can require iterating frontiers. Liveness prunes merges where no later read needs the value.
+
+Open \path{llvm/lib/Transforms/Utils/Mem2Reg.cpp}. Follow \code{PromotePass::run} into the helper that collects allocations. In the same directory open \code{PromoteMemoryToRegister.cpp}. Find \code{isAllocaPromotable} and search for the single-store fast path. Explain why a store that dominates every load can avoid a general merge algorithm.
+\try
+If y is overwritten with 42 immediately before the return on every path, which incoming value matters?
+\answer Neither. The final store supplies every read. Earlier stores are dead if no other use observes them.
+
+\chapter{Reading LLVM as a C++ library}
+\section{Ownership and references}
+Open Appendix B beside \path{01-branches/inspect.cpp}. A C++ reference such as \code{Function &function} names an existing object. A pointer can also represent absence. The arrow operator accesses a member through a pointer. A smart pointer such as the one returned by \code{parseIRFile} releases the owned module when it goes out of scope.
+
+The context manages shared IR infrastructure such as types. It must outlive the module. Local variables are destroyed in reverse construction order, so constructing the context first achieves that here. A module contains functions, a function contains basic blocks, and a block contains instructions. The nested range loops follow this containment. They differ from following possible branches at run time. Both arms appear in the listing even when a particular input executes one.
+
+\section{Values, users and uses}
+A value can have many uses. A user is an object that holds operands. One user can use the same value twice. In the following example the product has two uses and one consuming add.
+\begin{lstlisting}
+%p = mul i32 %x, 7
+%r = add i32 %p, %p
+ret i32 %r
+\end{lstlisting}
+A store may have no users and still be essential because it changes memory. A return has no users and still determines control flow. Counting uses alone cannot establish whether an instruction can be erased.
+
+\begin{lstlisting}
+01-branches/out/inspect 01-branches/out/ssa.ll
+01-branches/out/inspect 01-branches/out/simple.ll
+\end{lstlisting}
+The inspector asks \code{dyn_cast<PHINode>} whether a particular instruction is a phi. Success gives a typed pointer and access to incoming blocks and values. Failure yields a null pointer and the body is skipped. Find \code{PHINode} in \path{llvm/include/llvm/IR/Instructions.h}. Look at how the same index retrieves a block and a value.
+
+\section{Building instead of parsing}
+A C++ front end can use \code{IRBuilder} with an insertion point in an existing empty entry block. Here B is a builder and X is an \code{i32} parameter represented by a pointer to \code{Value}.
+\begin{lstlisting}[language=C++]
+B.SetInsertPoint(entry);
+auto *product = B.CreateMul(B.getInt32(2), B.getInt32(3));
+auto *sum = B.CreateAdd(X, product, "sum");
+B.CreateRet(sum);
+\end{lstlisting}
+The default builder can fold the constant product as it constructs the IR. The returned value may therefore be a constant. That is why code should avoid assuming every result is an instruction. Inspect \path{llvm/examples/Kaleidoscope/Chapter3/toy.cpp} and locate \code{BinaryExprAST::codegen}. Its floating-point operations reflect a different source language.
+\try
+What happens if we continue inserting ordinary instructions after the return?
+\answer The terminator must end its block. Move the insertion point before the return or build a different block with appropriate incoming control flow.
+
+\chapter{Optimization and the limits of algebra}
+\section{Observe one pass at a time}
+\begin{lstlisting}
+"$L/opt" -S -verify-each -passes=instcombine build/f.ll
+python3 labs/tiny.py llvm '(x+1)*(x+1)' > build/repeat.ll
+"$L/opt" -S -passes=early-cse build/repeat.ll
+\end{lstlisting}
+Constant folding replaces the product of two known numbers with six. Common subexpression elimination can reuse the first addition when it dominates the second and both have the same meaning. A load requires extra care. If a store through a different pointer might refer to the same bytes, the old load may be stale. This possibility is called aliasing.
+
+Look in \path{01-branches/out/simple.ll}. On this build \code{simplifycfg} reduces the diamond to one block ending with the following choice.
+\begin{lstlisting}
+%y.0 = select i1 %cmp, i32 %add, i32 %sub
+ret i32 %y.0
+\end{lstlisting}
+Both arithmetic instructions now precede the choice. A phi chooses by incoming edge. A select chooses by a boolean value. Moving a call that prints text out of a branch could print even on the path that should stay silent. That change would violate observable behavior.
+
+\section{Overflow and poison}
+With four-bit signed arithmetic the largest positive value is seven. A plain four-bit add of seven and one yields the pattern 1000. An LLVM add with \code{nsw} promises no signed wrap. Violating that promise produces a special poison value. Many operations propagate poison. Using poison as a branch condition causes undefined behavior. A select with a defined condition can ignore a poison operand on the unchosen side.
+
+This distinction matters for the branch lab. The C source uses signed int. For inputs close enough to the limits, the selected arithmetic can overflow and the C program has undefined behavior. The handwritten MLIR example uses plain wrapping arithmetic. Compare them only on inputs where the C arithmetic is defined. Tiny explicitly wraps and its emitter omits the promise.
+
+\section{Pass managers}
+A transformation pass changes IR. An analysis computes facts such as dominance. A pass manager schedules work and caches results. A pass that changes edges must update the dominator tree or invalidate it. Incorrectly preserving a stale analysis can make a later transformation wrong even when the immediate IR is valid.
+\begin{lstlisting}
+"$L/opt" -disable-output -debug-pass-manager \
+  -passes='function(mem2reg,simplifycfg)' 01-branches/out/raw.ll
+\end{lstlisting}
+\try
+Is $(x+1)>x$ always true for a wrapping unsigned integer?
+\answer At the largest input the sum wraps to zero. A proof over ordinary mathematical integers silently assumes a different domain.
+
+\chapter{From IR to executable bytes}
+\begin{lstlisting}
+"$L/clang" -O2 -S build/f.ll -o build/f.s
+"$L/clang" -O2 -c build/f.ll -o build/f.o
+"$L/llvm-nm" build/f.o
+"$L/clang" labs/main.c build/f.o -o build/demo
+./build/demo
+\end{lstlisting}
+Instruction selection maps IR computations to operations the target offers. Legalization handles types or operations the machine lacks. Register allocation assigns a limited supply of physical registers to temporary values. When too many values must stay live, the compiler can spill some to stack slots. Scheduling orders instructions subject to dependencies and machine constraints.
+
+\section{Decode the actual result}
+For the original expression on the local x86-64 Linux build, the important assembly is
+\begin{lstlisting}
+leal 6(%rdi), %eax
+retq
+\end{lstlisting}
+The calling convention places the low 32 bits of the first integer argument in the low part of the RDI register. The effective-address calculation adds six and writes the low 32 bits to EAX, the integer return register. Despite the parentheses this instruction does not read memory. The caller supplied a return address when making the call. The return transfers control there.
+
+An application binary interface (ABI) defines rules such as argument placement, register preservation and data layout. The C driver and our generated function must agree. A target triple identifies a target environment. A data layout describes details such as alignment and pointer sizes. Inspect both near the top of the raw branch file.
+
+\section{Linking and running}
+An object file contains code and symbols. The driver's call refers to an external symbol f. A relocation tells a linker which encoded reference needs adjustment once addresses are known. Linking combines the driver, the definition and required runtime pieces. A loader maps the executable and needed shared libraries into memory. Startup code eventually calls main.
+
+A JIT performs compilation in a running process. The branch script uses \code{lli} with a small main returning zero on success. Read its comparison. This avoids confusing a computed negative number with a shell exit status.
+\try
+Why can the compiler remove multiplication while retaining addition?
+\answer Both factors are known during compilation. The parameter arrives from the caller. If a particular caller passes a constant and the optimizer can see the body, the whole computation may fold there.
