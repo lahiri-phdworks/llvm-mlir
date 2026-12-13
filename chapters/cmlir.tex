@@ -255,3 +255,59 @@ br i1 %5, label %6, label %10
   br label %2
 \end{lstlisting}
 The first phi supplies the index. The second supplies the sum. Both start at zero, so identify them by following their uses. The index participates in the signed comparison and the square. The sum feeds the addition. Observe that the counter increment carries a no-signed-wrap promise while the sum does not. The largest executing index is strictly below a signed 32-bit bound, so incrementing by one is safe. Nothing gives the running sum that guarantee.
+
+\chapter{Inside the lowering driver}
+\section{Register only what this language uses}
+Open \path{02-cmlir/lower.cpp}. A registry describes available dialects and extensions. A context owns shared objects such as types. The module is the program being transformed. The distinction matters when two programs have the same types but entirely different operations.
+\lstinputlisting[language=C++,firstline=38,lastline=47]{02-cmlir/lower.cpp}
+The first registration gives the parser names it can recognize. The next registrations supply conversion rules for arithmetic, functions and branches. The final two provide translation support for builtin operations such as the module and the LLVM dialect operations inside it. An operation can parse successfully and still lack an implementation at a later stage.
+
+\section{Pass ownership across a C interface}
+\lstinputlisting[language=C++,firstline=49,lastline=53]{02-cmlir/lower.cpp}
+Read the declaration in \path{mlir/include/mlir-c/IR.h}. The parser transfers module ownership to its caller. The wrapper around the context is a borrowed handle. A null module indicates failure. On success we transfer responsibility for cleanup to an owning C++ object. Calling the C destruction routine as well would destroy the same module twice. Local destruction order keeps the context alive until after the module is released.
+
+The verifier checks the operation tree. The parser may already reject malformed input. A successful parse and verification establish the structural rules of the loaded dialects. They cannot tell whether our source language intended addition or subtraction.
+
+\section{Run two passes and one translation}
+\lstinputlisting[language=C++,firstline=55,lastline=65]{02-cmlir/lower.cpp}
+The first pass replaces a structured loop with branches. The second converts the remaining supported dialects to the LLVM dialect. Saving the same module after each pass makes the intermediate states visible. The translation creates a separate LLVM module in an LLVM context. The shell redirects the printed LLVM text to a file. Diagnostics go to the error stream.
+
+\begin{lstlisting}
+# From the repository root
+cd 02-cmlir
+./build.sh
+mkdir -p out/own
+python3 cmlir.py examples/squares.cm > out/own/input.mlir
+out/lower out/own/input.mlir out/own/cfg.mlir \
+  out/own/low.mlir > out/own/result.ll
+"$HOME/llvm_build/bin/opt" -passes=verify -disable-output out/own/result.ll
+"$HOME/llvm_build/bin/clang" -O2 driver.c out/own/result.ll -o out/own/f
+printf '%s\n' 0 1 2 5 | out/own/f
+\end{lstlisting}
+Expect 0, 0, 1 and 30. The first two zeroes have different explanations. Zero trips preserve the initializer. One trip adds the square of zero.
+
+\section{Debug a real type error}
+In the loop header remove only the final induction type annotation. Keep the result type. The test script does this automatically in a separate file.
+\begin{lstlisting}
+# Inside 02-cmlir after running the tests
+cat out/bad.mlir
+cat out/bad.log
+\end{lstlisting}
+The parser reports conflicting uses of the induction variable as \code{i32} and \code{index}. Follow the name backward from the multiply to the loop header. Omitting the annotation lets the induction variable default to index. The arithmetic expects a 32-bit integer. Restore the trailing type. Another valid design uses index bounds, an index step and an explicit index cast inside the body, as in Chapter 13. Merely changing the multiplication would leave the bounds and result inconsistent.
+
+\section{Connect a C harness}
+\lstinputlisting[language=C]{02-cmlir/driver.c}
+The external declaration tells the C compiler which function to call and which arguments and result to expect. Linking resolves f to the definition emitted by the compiler. The scan and print macros request the platform's format for a signed 32-bit integer. Supply only valid input values in that range. Each successful scan drives one call.
+
+\section{Test against a different calculation}
+\lstinputlisting[language=Python,firstline=5,lastline=14]{02-cmlir/test.py}
+For positive $n$, the formula $n(n-1)(2n-1)/6$ computes the sum without a loop. Python computes the product exactly before division. Then the signed helper reduces the answer to the target bit width. Wrapping before dividing could change the result.
+
+Each of three scalar examples has eleven inputs. The loop has ten, skipping a prohibitively long positive bound. The script checks 43 comparisons, seven invalid source programs and one invalid MLIR file. These tests sample behavior. The loop invariant from Chapter 17 explains why the transformation works generally.
+
+\try
+Make a copy of the sum-of-squares source and change only the update to \code{s = s + i;}. Predict results for 0, 1, 2 and 5. Which input first distinguishes the original from this edit?
+\answer The new results are 0, 0, 1 and 10. The smallest distinguishing nonnegative bound is 3 because the term for $i=2$ changes from four to two. This is exactly the boundary case a test collection containing only 0, 1 and 2 would miss.
+
+\section{Further reading}
+Use the \href{https://mlir.llvm.org/docs/CAPI/}{MLIR C API guide} to review handle ownership, the \href{https://mlir.llvm.org/docs/Dialects/SCFDialect/}{structured control flow reference} to inspect loop signatures, and the \href{https://mlir.llvm.org/docs/Tutorials/Toy/}{Toy tutorial} to compare a larger front end. For a new operation, start with the \href{https://mlir.llvm.org/docs/DialectConversion/}{dialect conversion guide} and write down when that operation must disappear.
