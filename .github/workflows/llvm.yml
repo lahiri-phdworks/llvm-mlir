@@ -14,6 +14,8 @@ jobs:
     container: ubuntu:26.04
     timeout-minutes: 25
     env:
+      LAB_DEBUG: "1"
+      PYTHONUNBUFFERED: "1"
       LLVM_BUILD: /usr/lib/llvm-21
       MLIR_INCLUDE: /usr/lib/llvm-21/include
     steps:
@@ -36,3 +38,19 @@ jobs:
         run: ./labs/check.sh
       - name: Compile the cMLIR driver and run all four Lab 2 examples
         run: ./02-cmlir/run.sh
+      - name: Lower and execute the four native MLIR kernels
+        run: ./03-kernels/run.sh
+      - name: Show example inputs and native results
+        run: python3 03-kernels/demo.py
+      - name: Summarize the lab run
+        if: always()
+        run: |
+          {
+            echo "## LLVM and MLIR labs"
+            echo "Job status: ${{ job.status }}"
+            for dir in 01-branches/out 02-cmlir/out 03-kernels/out; do
+              if [ -d "$dir" ]; then
+                echo "- $dir generated $(find "$dir" -name '*.ll' | wc -l) LLVM IR files"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

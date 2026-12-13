@@ -1,4 +1,5 @@
 """Compare native output with independent mathematical formulas."""
+import os
 import subprocess
 from cmlir import compile_source
 
@@ -21,6 +22,9 @@ for name, model in cases.items():
                          capture_output=True, timeout=10, check=True)
     got = list(map(int, run.stdout.splitlines()))
     expected = [signed(model(x)) for x in inputs]
+    if os.getenv("LAB_DEBUG") == "1":
+        for x, actual, want in zip(inputs, got, expected):
+            print(f"[{name}] x={x} expected={want} actual={actual}")
     if got != expected:
         raise SystemExit(f'{name}: expected {expected}, got {got}')
     print(f'{name}: {len(inputs)} native results matched')
@@ -37,6 +41,7 @@ for body, diagnostic in [
     try:
         compile_source('int f(int x){' + body + '}')
     except ValueError as error:
+        print(f"[negative] {body} -> {error}")
         if diagnostic not in str(error):
             raise
     else:

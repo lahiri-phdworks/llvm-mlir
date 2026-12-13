@@ -1,0 +1,202 @@
+\chapter{Lab 3: compiling algorithms with MLIR}
+\section{Choose where to begin}
+In Lab 2 we wrote a parser for a small language. Suppose we want to compile a matrix product today. We can begin directly in MLIR, express the product in one operation and study how a compiler implements it. Later a front end could emit that operation after checking the source program's shapes.
+
+A kernel here is a function responsible for one computation. We will compile four functions into shared libraries and load them from Python on 64-bit Linux. Python provides the data and the compiled code performs the arithmetic. Start at the repository root.
+\begin{lstlisting}
+./03-kernels/run.sh
+python3 03-kernels/demo.py
+\end{lstlisting}
+The first command builds and tests. The second prints these results.
+\begin{lstlisting}
+gcd(48, 18) = 6
+second differences = [0, 2, 2, 2, 0]
+dot product = 42
+matrix product = [58, 64] [139, 154]
+\end{lstlisting}
+Edit \path{03-kernels/demo.py} to change inputs without recompiling. Changing an operation in a source file requires running the build again.
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+What the algorithm needs & Representation to look for\\
+\midrule
+Stop when a value reaches zero & \code{scf.while} and \code{scf.condition}\\
+Read the two neighbors of a cell & \code{affine.load} with index expressions\\
+Combine four products at once & \code{vector.load} and \code{vector.reduction}\\
+Describe a matrix contraction & \code{linalg.matmul}\\
+Share a buffer with a caller & \code{memref} and a C interface\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\newpage
+\section{Euclid's algorithm with two moving values}
+The greatest common divisor is the largest positive integer dividing both inputs, when at least one input is positive. Use zero for the special pair $(0,0)$. A divisor of $a$ and $b$ also divides $a-qb$ for any integer $q$. Choosing the quotient makes that difference the remainder. Conversely a divisor of $b$ and the remainder divides $a$. The set of common divisors survives each step.
+
+\lstinputlisting{03-kernels/gcd.mlir}
+The two result slots belong to one operation. The suffix after the hash selects a slot, starting at zero. Only the first result is returned. The first region tests whether y is nonzero. A true condition transfers both values to the second region. A false condition supplies the results of the entire loop. Yielding from the second region supplies the next test.
+
+\begin{center}
+\begin{tabular}{rrrr}
+\toprule
+$x$ & $y$ & Remainder & Next pair\\
+\midrule
+48&18&12&$(18,12)$\\
+18&12&6&$(12,6)$\\
+12&6&0&$(6,0)$\\
+6&0&skipped&exit\\
+\bottomrule
+\end{tabular}
+\end{center}
+A nonzero divisor gives a smaller unsigned remainder. This is why the loop terminates. The check must precede the remainder operation. Computing a remainder with divisor zero would be invalid. The unsigned operation makes sense for inputs from zero through $2^{32}-1$. The Python wrapper uses unsigned 32-bit values for this function.
+\try
+What happens for $(0,9)$ and $(9,0)$?
+\answer Both return nine. The first performs one remainder and the second performs none. Compare their paths in \path{03-kernels/out/gcd/cfg.mlir}.
+
+\newpage
+\section{A stencil over neighboring cells}
+A stencil applies the same local rule at many positions. A useful measure of how a sequence curves is the difference between two adjacent slopes,
+\[
+ (a_{i+1}-a_i)-(a_i-a_{i-1})=a_{i-1}-2a_i+a_{i+1}.
+\]
+For a straight line the slopes agree. For the squares $1,4,9,16,25$, the first differences are $3,5,7,9$ and every interior second difference is two.
+
+\begin{center}
+\begin{tikzpicture}
+\foreach \x/\v in {0/1,1/4,2/9,3/16,4/25}
+  \node[box,minimum width=14mm] (x\x) at (2*\x,0) {\v};
+\node[box] (r) at (4,-2) {$4-18+16=2$};
+\draw[flow] (x1)--node[left]{$+1$}(r);
+\draw[flow] (x2)--node[right]{$-2$}(r);
+\draw[flow] (x3)--node[right]{$+1$}(r);
+\end{tikzpicture}
+\end{center}
+\lstinputlisting{03-kernels/stencil.mlir}
+The question mark in the memory type represents a length supplied at run time. Dimension zero is the only dimension. The affine map uses a symbol for the length, which stays fixed during this loop. The exclusive upper limit is $n-1$. Therefore the largest processed index is $n-2$ and the right neighbor is at most $n-1$.
+
+The output endpoints retain whatever was there before the call. The demo initializes them to zero. The tests use $-777$ to catch an accidental store of zero. Lengths below three have no interior and cause no stores. Keep input and output separate. Updating the input in place could change the left neighbor used by the next iteration.
+
+\newpage
+\section{A dot product in groups of four}
+The dot product multiplies matching entries, then sums the products. For six numbers and six twos the result is $2(1+2+3+4+5+6)=42$. A four-lane vector can process the first four pairs. Loading another four pairs would cross the end. We need a second, shorter loop.
+
+\lstinputlisting{03-kernels/dot.mlir}
+Let $e=n-(n\bmod 4)$. Then $e$ is a multiple of four and $0\le n-e<4$. A vector iteration starting at $e-4$ ends at $e-1$. The scalar loop starts at $e$. The two parts cover every position exactly once.
+
+\begin{center}
+\begin{tabular}{rrrr}
+\toprule
+Length & $e$ & Full groups & Scalar positions\\
+\midrule
+3&0&0&0, 1, 2\\
+4&4&1&none\\
+5&4&1&4\\
+10&8&2&8, 9\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection*{Trace the lanes}
+For ten inputs $1$ through $10$ and ten twos, start with four zeroes. The first four products give $(2,4,6,8)$. Add the next four products $(10,12,14,16)$ lane by lane. Now the vector holds $(12,16,20,24)$. Horizontal reduction adds those four entries to obtain 72. The remaining terms 18 and 20 produce 110.
+
+\begin{center}
+\begin{tikzpicture}
+\foreach \x/\v in {0/12,1/16,2/20,3/24}
+  \node[box] (v\x) at (1.5*\x,0) {\v};
+\node[box] (sum) at (2.25,-1.6) {reduce to 72};
+\foreach \x in {0,1,2,3} \draw[flow] (v\x)--(sum);
+\node[box] (tail) at (6,-1.6) {add 18 and 20};
+\node[box] (ret) at (9,-1.6) {110};
+\draw[flow] (sum)--(tail);
+\draw[flow] (tail)--(ret);
+\end{tikzpicture}
+\end{center}
+Inspect the LLVM output before native optimization.
+\begin{lstlisting}
+grep -E 'vector.reduce|<4 x i32>' 03-kernels/out/dot/kernel.ll
+\end{lstlisting}
+The vector phi carries the four partial sums. A reduction intrinsic expresses the final combination. The backend chooses how to implement those operations on the target. A four-lane IR type alone cannot promise a fourfold speedup. Loads, reduction, tail handling and the length distribution all matter.
+
+Integer addition modulo $2^{32}$ permits this regrouping. A floating-point version would have to address rounding differences. Both input buffers must be contiguous and equally long. The kernel derives its bound from the first argument and relies on the caller for the second.
+\try
+For length eight, how many times does the reduction operation execute?
+\answer Once. The vector body executes twice. The reduction is outside the loop. Reducing on every iteration would introduce a different dependency between iterations.
+
+\chapter{From a matrix operation to a callable library}
+\section{One operation describes three loops}
+\lstinputlisting{03-kernels/matmul.mlir}
+Each argument is a two-dimensional buffer. The sizes are known at run time. If A has shape $M\times K$ and B has shape $K\times N$, C must have shape $M\times N$. The operation computes
+\[
+ C_{ij}\gets C_{ij}+\sum_{t=0}^{K-1} A_{it} B_{tj}.
+\]
+The existing output participates in the answer. For an ordinary product, initialize C to zero. This detail is easy to miss if you read only the operation name.
+
+\[
+ A=\begin{pmatrix}1&2&3\\4&5&6\end{pmatrix},\quad
+ B=\begin{pmatrix}7&8\\9&10\\11&12\end{pmatrix},\quad
+ AB=\begin{pmatrix}58&64\\139&154\end{pmatrix}.
+\]
+Follow just the upper-left entry. Choose row zero of A and column zero of B. With initial value zero the successive totals are 7, 25 and 58. With initial value seven they are 14, 32 and 65. The tests deliberately use the second initialization.
+
+\begin{lstlisting}
+cat 03-kernels/out/matmul/loops.mlir
+\end{lstlisting}
+Rename the three induction variables i, j and t on paper. You should find this algorithm.
+\begin{lstlisting}
+for i in range(M):
+    for j in range(N):
+        for t in range(K):
+            C[i,j] = C[i,j] + A[i,t] * B[t,j]
+\end{lstlisting}
+The first two loops choose a result cell. The third loop repeatedly reads and writes that same cell. At $K=0$ no update occurs. At $M=0$ or $N=0$ there are no output cells. All three cases are tested.
+
+\section{Why a pointer alone is insufficient}
+A pointer to the first integer cannot say whether six elements represent a $2\times3$ matrix or a $3\times2$ matrix. A ranked memory reference carries the missing information. For the contiguous $2\times3$ matrix in the demo, the descriptor stores the following fields.
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Field & Example & Meaning\\
+\midrule
+Allocated pointer & base & Original storage\\
+Aligned pointer & base & Address used for indexing\\
+Offset & 0 & Starting position in elements\\
+Sizes & $(2,3)$ & Rows and columns\\
+Strides & $(3,1)$ & Element steps per dimension\\
+\bottomrule
+\end{tabular}
+\end{center}
+The element at row one, column two has linear position $0+1\cdot3+2\cdot1=5$. At four bytes per element, it starts twenty bytes past the aligned pointer. The descriptor's strides count elements. These functions expect the default contiguous layout. To support other layouts, adjust the MLIR types and indexing contract together.
+
+\lstinputlisting[language=Python,firstline=9,lastline=25]{03-kernels/kernels.py}
+The Python object holds a reference to the storage so its lifetime covers the call. For these ranks, multiplying all later sizes produces the row-major stride. The product of an empty sequence is one. This gives the last dimension stride one.
+
+\section{Read the calling convention}
+\begin{lstlisting}
+grep '^define' 03-kernels/out/matmul/kernel.ll
+\end{lstlisting}
+The internal function on this build receives seven fields for each of three matrices. The generated wrapper named \code{_mlir_ciface_matmul} accepts just three pointers to descriptors. The attribute \code{llvm.emit_c_interface} requested that wrapper. Passing three bare data addresses to it would cause array contents to be interpreted as descriptor fields. Use a descriptor of the correct rank for every argument.
+\lstinputlisting[language=Python,firstline=28,lastline=39]{03-kernels/kernels.py}
+Python's \code{ctypes} loads the shared object and specifies each argument and return type. The GCD function takes two unsigned scalars directly. The dot product returns a signed scalar. Matrix multiplication and the stencil return through their output buffers. The caller owns all allocations.
+
+\section{Read the compiler pipeline}
+\lstinputlisting{03-kernels/run.sh}
+\begin{enumerate}
+\item Lower Linalg to loops and turn affine indexing into ordinary arithmetic and memory operations. Examine \code{loops.mlir} while loop bounds are still recognizable.
+\item Lower structured control flow to blocks. In \code{cfg.mlir}, look for the branches that carry values back to a loop header.
+\item Convert vectors, memory references and other supported operations to the LLVM dialect. Reconcile compatible temporary casts. A remaining unsupported operation needs its own lowering.
+\item Export actual LLVM IR and run its verifier. Clang then compiles position-independent code and links a shared library.
+\item Load the result in Python and compare it against independent calculations. The driver stops on a failed compilation before the test harness can accidentally load a stale result.
+\end{enumerate}
+
+\section{Use the logs to locate a mistake}
+\begin{lstlisting}
+LAB_DEBUG=1 ./03-kernels/run.sh > build/trace.log 2>&1
+grep -F '[kernel]' build/trace.log | head
+\end{lstlisting}
+In a fresh checkout create the build directory first. The shell opens the log before launching the script. Stage messages identify the next output file. Debug mode also prints commands, source line numbers and expected versus actual answers. If verification fails, read the last completed IR file. If compilation succeeds but a numerical test fails, first check the shape, initial output and signed interpretation of the integers.
+
+\try
+Use a scratch copy of the demo and initialize C to four sevens. Can this distinguish an accumulating product from one that overwrites the destination when $K=0$?
+\answer Yes. With positive M and N the accumulating version leaves all sevens intact. A version that clears the destination first leaves zeroes. The empty reduction gives a particularly simple way to expose the difference.
