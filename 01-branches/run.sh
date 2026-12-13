@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out
-L="$HOME/llvm_build/bin"
+L="${LLVM_BUILD:-$HOME/llvm_build}/bin"
 "$L/clang" -O0 -Xclang -disable-O0-optnone -fno-discard-value-names -S -emit-llvm adjust.c -o out/raw.ll
 "$L/opt" -S -verify-each -passes=mem2reg out/raw.ll -o out/ssa.ll
 "$L/opt" -S -verify-each -passes=simplifycfg out/ssa.ll -o out/simple.ll

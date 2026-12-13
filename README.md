@@ -1,5 +1,7 @@
 # From Characters to Machine Code
 
+[Read the complete PDF](book.pdf) · [Browse the LaTeX source](book.tex) · [Continuous integration](.github/workflows/llvm.yml)
+
 Build a small compiler, follow values through MLIR, and inspect the LLVM IR that runs on your machine. Start with [book.tex](book.tex). Chapters 11–15 introduce MLIR. Chapters 16–18 walk through the cMLIR project.
 
 ## Build the book
@@ -73,3 +75,9 @@ The online manuals evolve. For exact APIs use the headers and examples in your m
 ## Other book checks
 
 Run `./labs/check.sh` for Tiny, TableGen, the LLVM rewrite and the branch lab. Run the second lab separately. Keep PDFs, build products and native binaries under the ignored build and out directories. The small checked-in .ll and .mlir examples are readable text.
+
+## GitHub Actions
+
+The [LLVM and MLIR workflow](.github/workflows/llvm.yml) runs on pushes, pull requests and manual dispatch. It uses Ubuntu 26.04 packages for LLVM 21 inside a container, checks both standalone MLIR tools, then runs both test scripts. A failure in any required tool, compiler, verifier or result comparison fails the job. No job commits build products.
+
+The scripts default to your local build. Set `LLVM_BUILD` to a different matching prefix and `MLIR_INCLUDE` to the directory containing the mlir and mlir-c headers if using installed libraries. Start with a fresh out directory when switching toolchains.

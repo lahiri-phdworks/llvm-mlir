@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
-L="$HOME/llvm_build/bin"
-S="$HOME/llvm-project"
+L="${LLVM_BUILD:-$HOME/llvm_build}/bin"
+I="${MLIR_INCLUDE:-$HOME/llvm-project/mlir/include}"
 python3 labs/tiny.py llvm 'x + 2 * 3' > build/f.ll
 python3 labs/tiny.py mlir 'x + 2 * 3' > build/f.mlir
 diff -u labs/f.ll build/f.ll
@@ -18,7 +18,7 @@ done
 python3 labs/tiny.py llvm '(x+0)+0' > build/z.ll
 build/remove_zero build/z.ll > build/clean.ll
 grep -F 'ret i32 %x' build/clean.ll
-"$L/mlir-tblgen" -I "$S/mlir/include" -gen-op-decls labs/Square.td -o build/Square.h.inc
+"$L/mlir-tblgen" -I "$I" -gen-op-decls labs/Square.td -o build/Square.h.inc
 ./01-branches/run.sh
 ./01-branches/experiment.sh
 if [[ -x "$L/mlir-opt" && -x "$L/mlir-translate" ]]; then

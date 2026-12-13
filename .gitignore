@@ -10,3 +10,5 @@
 *.o
 *.bc
 __pycache__/
+
+!/book.pdf

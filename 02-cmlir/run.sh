@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-L="$HOME/llvm_build/bin"
+L="${LLVM_BUILD:-$HOME/llvm_build}/bin"
 ./build.sh
 for source in examples/*.cm; do
   dir="out/$(basename "$source" .cm)"
   mkdir -p "$dir"
   python3 cmlir.py "$source" > "$dir/source.mlir"
+  diff -u "${source%.cm}.mlir" "$dir/source.mlir"
   out/lower "$dir/source.mlir" "$dir/cfg.mlir" "$dir/low.mlir" > "$dir/f.ll"
   "$L/opt" -passes=verify -disable-output "$dir/f.ll"
   "$L/clang" -Wno-override-module -O2 driver.c "$dir/f.ll" -o "$dir/f"

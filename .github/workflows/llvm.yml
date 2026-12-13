@@ -1,0 +1,38 @@
+name: LLVM and MLIR labs
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  labs:
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 25
+    env:
+      LLVM_BUILD: /usr/lib/llvm-21
+      MLIR_INCLUDE: /usr/lib/llvm-21/include
+    steps:
+      - name: Install matching Clang, LLVM and MLIR packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential python3 clang-21 llvm-21-dev \
+            lld-21 libmlir-21-dev mlir-21-tools
+          echo "$LLVM_BUILD/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tools required for the complete MLIR path
+        run: |
+          "$LLVM_BUILD/bin/llvm-config" --version
+          "$LLVM_BUILD/bin/mlir-opt" --version
+          "$LLVM_BUILD/bin/mlir-translate" --version
+      - name: Build and run Tiny, the LLVM rewrite and Lab 1
+        run: ./labs/check.sh
+      - name: Compile the cMLIR driver and run all four Lab 2 examples
+        run: ./02-cmlir/run.sh
